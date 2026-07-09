@@ -1,0 +1,5 @@
+fastapi
+uvicorn
+python-gitlab
+python-dotenv
+e2b-code-interpreter
