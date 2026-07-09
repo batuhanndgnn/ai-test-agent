@@ -1,5 +1,5 @@
-fastapi
-uvicorn
-python-gitlab
-python-dotenv
-e2b-code-interpreter
+fastapi>=0.115
+uvicorn>=0.32
+python-gitlab>=5.0
+python-dotenv>=1.0
+e2b-code-interpreter>=1.0

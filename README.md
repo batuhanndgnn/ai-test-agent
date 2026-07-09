@@ -57,6 +57,15 @@ Local sunucuyu GitLab'a bağlamak için bir tünel gerekir (örn. `ngrok http 80
 
 `.env` asla commit edilmez (`.gitignore`'da).
 
+## Testler
+
+```bash
+pip install -r requirements-dev.txt
+pytest tests/ -v
+```
+
+`tests/test_redact.py`, `redact_secrets()` fonksiyonunu (secret maskeleme mantığı) kapsar. Push/PR'da `.github/workflows/ci.yml` bu testleri otomatik çalıştırır.
+
 ## Şu anki durum
 
 - ✅ Webhook alma, secret doğrulama, diff + dosya bağlamı çekme
@@ -70,3 +79,7 @@ Local sunucuyu GitLab'a bağlamak için bir tünel gerekir (örn. `ngrok http 80
 - Sandbox izolasyonu olmadan LLM-üretimi kod asla çalıştırılmaz (E2B mikro-VM izolasyonu)
 - Diff/dosya içeriği LLM'e gitmeden önce regex tabanlı redaction'dan geçer
 - Webhook endpoint'i secret token ile korunur
+
+## Lisans
+
+MIT — detaylar için [LICENSE](./LICENSE) dosyasına bakın.
