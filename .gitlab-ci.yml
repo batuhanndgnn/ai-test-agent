@@ -1,0 +1,11 @@
+stages:
+  - test
+
+ai-generated-tests:
+  stage: test
+  image: python:3.11-slim
+  rules:
+    - if: '$AI_GENERATED_TESTS == "true"'
+  script:
+    - pip install pytest
+    - pytest tests/ -v
