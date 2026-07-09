@@ -23,6 +23,13 @@ logger = logging.getLogger("ai_test_agent")
 
 app = FastAPI()
 
+
+@app.get("/health")
+async def health_check():
+    """Basit sağlık kontrolü -- deploy sonrası servisin ayakta olup olmadığını
+    doğrulamak (uptime monitoring, load balancer health check vb.) için."""
+    return {"status": "ok"}
+
 # Token ve API anahtarlarını .env dosyasından çekiyoruz
 GITLAB_URL = "https://gitlab.com"
 GITLAB_TOKEN = os.getenv("GITLAB_TOKEN")
@@ -89,7 +96,12 @@ def mock_ai_generate_test(diff_text, dosya_icerigi, son_hata="", deneme_sayisi=1
     logger.info(f"Mock AI (Deneme {deneme_sayisi}): Bilinmeyen bir hata tipiyle karşılaştım, genel bir güvenli sürüm üretiyorum...")
     return "def topla(a, b):\n    return a + b\n\nprint(f'Otonom Test Sonucu (genel): {topla(1, 1)}')"
 # -----------------------------------------------------
-
+# --- YENİ EKLENEN: Sınıflandırıcı (Maliyet Optimizasyonu) Katmanı ---
+def mock_task_classifier(diff_text: str) -> str:
+    """Upsun mimarisindeki Haiku/Opus ayrımı. Gelen işin zorluğunu belirler."""
+    if len(diff_text) < 100 or "README" in diff_text:
+        return "simple_task" # Ucuz ve hızlı modele gidecek
+    return "complex_task" # Kapsamlı (pahalı) modele gidecek
 
 def process_push_event(project_id: int, commit_sha: str) -> None:
     """
@@ -99,8 +111,6 @@ def process_push_event(project_id: int, commit_sha: str) -> None:
     çalıştırır (bkz. Starlette run_in_threadpool) -- yani event loop asla
     bloklanmaz, ayrıca asyncio.to_thread() ile elle sarmalamaya gerek kalmaz.
     """
-    logger.info(f"Otonom ajan devrede | Proje ID: {project_id} | Commit: {commit_sha}")
-
     try:
         project = gl.projects.get(project_id)
         commit = project.commits.get(commit_sha)
@@ -124,6 +134,15 @@ def process_push_event(project_id: int, commit_sha: str) -> None:
         diff_text = redact_secrets(diff_text)
         dosya_icerikleri = redact_secrets(dosya_icerikleri)
 
+        # Sınıflandırıcı: diff_text artık tanımlı olduğu için buraya taşındı
+        # (önceki haliyle burası UnboundLocalError fırlatıp fonksiyonu daha
+        # başlamadan çökertiyordu). NOT: task_complexity şu an sadece logluyor,
+        # henüz gerçek bir model seçimine bağlanmadı -- gerçek LLM entegre
+        # olunca "simple_task" ucuz modele, "complex_task" güçlü modele
+        # yönlendirilecek.
+        task_complexity = mock_task_classifier(diff_text)
+        logger.info(f"Görev sınıflandırıldı: {task_complexity}. Uygun model seçiliyor (henüz stub)...")
+
         # OTONOM SELF-HEALING (KENDİ KENDİNİ İYİLEŞTİRME) DÖNGÜSÜ
         max_deneme = 3
         deneme = 0
@@ -140,7 +159,9 @@ def process_push_event(project_id: int, commit_sha: str) -> None:
             try:
                 with Sandbox.create() as sandbox:
                     logger.info("Kod E2B Bulut Sandbox'ına gönderildi, koşturuluyor...")
-                    execution = sandbox.run_code(ai_test_kodu)
+                    # timeout: kod bir sonsuz döngüye girerse self-healing loop'un
+                    # sonsuza kadar beklememesi için üst sınır (saniye).
+                    execution = sandbox.run_code(ai_test_kodu, timeout=30)
 
                     if execution.error:
                         son_hata = f"{execution.error.name}: {execution.error.value}"
@@ -161,15 +182,59 @@ def process_push_event(project_id: int, commit_sha: str) -> None:
                 son_hata = str(e)
                 logger.error(f"E2B altyapı bağlantı hatası: {son_hata}")
 
-        # Sonuçları GitLab Commit Yorumlarına Otonom Raporlama
+        # Sonuçları GitLab Commit Yorumlarına Otonom Raporlama ve REPOYA KAYDETME
         if basarili_mi:
-            yorum_metni = (
-                f"🤖 **AI Test Ajanı (Otonom Başarı Raporu):**\n"
-                f"Projeyi inceledim. Karşılaşılan hataları **{deneme}. denemede** "
-                f"kendi kendime iyileştirerek (Self-Healing), E2B bulut sandbox ortamında "
-                f"başarıyla koşan kararlı test kodunu ürettim:\n\n"
-                f"```python\n{ai_test_kodu}\n```"
-            )
+            import uuid
+            yeni_branch = f"ai-test-{uuid.uuid4().hex[:6]}"
+            dosya_adi = f"tests/test_otonom_{commit_sha[:6]}.py"
+            
+            try:
+                # 1. Yeni bir dal (branch) açıyoruz
+                project.branches.create({'branch': yeni_branch, 'ref': commit_sha})
+                logger.info(f"Yeni dal oluşturuldu: {yeni_branch}")
+
+                # 2. Üretilen kodu bu dala fiziksel bir dosya olarak ekliyoruz (GERÇEK COMMIT)
+                commit_data = {
+                    'branch': yeni_branch,
+                    'commit_message': f'🤖 AI Ajanı: {commit_sha[:6]} için otonom test eklendi',
+                    'actions': [
+                        {
+                            'action': 'create',
+                            'file_path': dosya_adi,
+                            'content': ai_test_kodu
+                        }
+                    ]
+                }
+                project.commits.create(commit_data)
+                logger.info(f"Test kodu repo'ya commit edildi! Dosya: {dosya_adi}")
+
+                # Pipeline Tetikleme: Testler repo'ya girdikten sonra, GitLab'ın
+                # kendi CI/CD sürecini bu yeni dal üzerinde koşturuyoruz. Repo'da
+                # .gitlab-ci.yml yoksa bu çağrı hata verir -- bu beklenen ve
+                # zararsız bir durumdur, o yüzden ayrı bir try/except'e alındı.
+                pipeline_status = "ℹ️ Pipeline tetiklenmedi (bu depoda .gitlab-ci.yml yok)."
+                try:
+                    pipeline = project.pipelines.create({
+                        'ref': yeni_branch,
+                        'variables': [{'key': 'AI_GENERATED_TESTS', 'value': 'true'}],
+                    })
+                    logger.info(f"CI/CD pipeline tetiklendi! Pipeline ID: {pipeline.id}")
+                    pipeline_status = f"✅ CI/CD pipeline tetiklendi ([#{pipeline.id}]({pipeline.web_url}))"
+                except Exception as pipe_e:
+                    logger.warning(f"Pipeline tetiklenemedi (muhtemelen .gitlab-ci.yml eksik): {pipe_e}")
+
+                yorum_metni = (
+                    f"🤖 **AI Test Ajanı (Otonom Başarı Raporu):**\n"
+                    f"Projeyi inceledim. Karşılaşılan hataları **{deneme}. denemede** "
+                    f"kendi kendime iyileştirerek (Self-Healing), E2B bulut sandbox ortamında "
+                    f"başarıyla koşan kararlı test kodunu ürettim.\n\n"
+                    f"✅ Kod `{yeni_branch}` isimli yeni dala **gerçek bir dosya ({dosya_adi})** olarak eklendi!\n"
+                    f"{pipeline_status}"
+                )
+                
+            except Exception as e:
+                logger.error(f"Dosya repoya eklenirken hata: {e}")
+                yorum_metni = f"🤖 Test başarılı oldu ancak repoya dosya olarak kaydedemedim. Hata: {e}\n\n```python\n{ai_test_kodu}\n```"
         else:
             yorum_metni = (
                 f"🚨 **AI Test Ajanı (Kritik Başarısızlık Raporu):**\n"
@@ -200,8 +265,8 @@ async def gitlab_webhook(
     # arka plana atacak bir iş yok -- ve burada gerçek bir hata varsa (401),
     # HTTP yanıtı henüz gönderilmediği için doğru status code dönebiliyoruz.
     if WEBHOOK_SECRET:
-        incoming_token = request.headers.get("X-Gitlab-Token")
-        if incoming_token != WEBHOOK_SECRET:
+        incoming_token = request.headers.get("X-Gitlab-Token", "")
+        if str(incoming_token).strip() != str(WEBHOOK_SECRET).strip():
             logger.warning("Reddedildi: geçersiz veya eksik X-Gitlab-Token header'ı.")
             raise HTTPException(status_code=401, detail="Invalid webhook token")
 
