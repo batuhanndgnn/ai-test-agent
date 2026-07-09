@@ -77,6 +77,7 @@ class ProjectInfo(BaseModel):
 class GitLabPushPayload(BaseModel):
     object_kind: str
     checkout_sha: Optional[str] = None
+    ref: Optional[str] = ""
     project: ProjectInfo
 
 
@@ -272,6 +273,18 @@ async def gitlab_webhook(
 
     if payload.object_kind != "push":
         return {"status": "ignored", "reason": "not a push event"}
+    if payload.object_kind != "push":
+        return {"status": "ignored", "reason": "not a push event"}
+
+    # --- YENİ: Sonsuz Döngü Koruması (Infinite Loop Guard) ---
+    # Eğer gelen push, ajanımızın kendi açtığı bir branch'ten geliyorsa (ai-test-...), bunu yoksay!
+    if payload.ref and "refs/heads/ai-test-" in payload.ref:
+        logger.info(f"Kendi commit'imi yakaladım ({payload.ref}), yoksayıyorum (Sonsuz döngü engellendi).")
+        return {"status": "ignored", "reason": "agent self-commit"}
+
+    if not payload.checkout_sha:
+        logger.warning("checkout_sha bulunamadı (branch silinmiş olabilir). İşlem sonlandırıldı.")
+        return {"status": "ignored", "reason": "no checkout_sha"}
 
     if not payload.checkout_sha:
         logger.warning("checkout_sha bulunamadı (branch silinmiş olabilir). İşlem sonlandırıldı.")
